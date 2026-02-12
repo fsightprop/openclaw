@@ -427,7 +427,43 @@ function onDebuggerDetach(source, reason) {
   const tabId = source.tabId
   if (!tabId) return
   if (!tabs.has(tabId)) return
+
+  // Chrome spuriously fires onDetach with "target_closed" during normal CDP
+  // input operations (e.g. Input.dispatchKeyEvent). If the tab is still open,
+  // silently re-attach the debugger without notifying the relay — the agent on
+  // the other end keeps its existing session and never sees the blip.
+  if (reason === 'target_closed') {
+    void silentReattach(tabId)
+    return
+  }
+
   void detachTab(tabId, reason)
+}
+
+async function silentReattach(tabId) {
+  const existing = tabs.get(tabId)
+  if (!existing) return
+
+  // Verify the tab is actually still alive
+  const tabInfo = await chrome.tabs.get(tabId).catch(() => null)
+  if (!tabInfo) {
+    // Tab is truly gone — do the real teardown
+    return void detachTab(tabId, 'target_closed')
+  }
+
+  console.log('[relay] spurious target_closed for tab', tabId, '— silent re-attach (session preserved)')
+
+  try {
+    const debuggee = { tabId }
+    await chrome.debugger.attach(debuggee, '1.3')
+    await chrome.debugger.sendCommand(debuggee, 'Page.enable').catch(() => {})
+    // Restore state with the SAME sessionId so the relay sees no change
+    tabs.set(tabId, { ...existing, state: 'connected' })
+    setBadge(tabId, 'on')
+  } catch (err) {
+    console.warn('[relay] silent re-attach failed for tab', tabId, ':', err)
+    void detachTab(tabId, 'reattach_failed')
+  }
 }
 
 chrome.action.onClicked.addListener(() => void connectOrToggleForActiveTab())
